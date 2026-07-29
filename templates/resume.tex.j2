@@ -171,6 +171,8 @@
 <# +%> keeps the newline trim_blocks would otherwise eat after the endif. #>
         \textbf{<< join_fields(it, f.bold)|tex >>}<% if ital %><< f.italic_sep|tex >>\textit{<< ital|tex >>}<% endif %> &<% if right %> \textit{<< right|tex >>}<% endif +%>
         \end{tabular*}\\
+<% if it.get('links') %>        {\footnotesize <% for lk in it.get('links') %>\href{<< lk.url|tex >>}{<< (lk.display or lk.label or lk.url)|tex >>}<% if not loop.last %> \,\textbar\, <% endif %><% endfor %>}\\
+<% endif %>
 <% if note %>        << f.note_label|tex >>: << note|tex >>
 <% endif %>
 <% if it.get(f.bullets) %>        \resumeItemListStart
