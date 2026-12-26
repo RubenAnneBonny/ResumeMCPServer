@@ -5,7 +5,6 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from resume_mcp_server.paths import OUTPUT_DIR
 
 # Hard ceiling on a single Tectonic invocation. Without this a hung compile
 # would block the MCP tool call indefinitely.
@@ -40,14 +39,16 @@ def compile_tex(tex_path: Path) -> CompileResult:
             ),
         )
 
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    # Compile beside the .tex, so a per-job folder keeps its own PDF.
+    outdir = tex_path.parent
+    outdir.mkdir(parents=True, exist_ok=True)
 
     try:
         proc = subprocess.run(
             [
                 "tectonic",
                 "--outdir",
-                str(OUTPUT_DIR),
+                str(outdir),
                 str(tex_path),
             ],
             capture_output=True,
@@ -67,7 +68,7 @@ def compile_tex(tex_path: Path) -> CompileResult:
             ),
         )
 
-    pdf_path = OUTPUT_DIR / (tex_path.stem + ".pdf")
+    pdf_path = outdir / (tex_path.stem + ".pdf")
 
     if proc.returncode == 0 and pdf_path.exists():
         return CompileResult(

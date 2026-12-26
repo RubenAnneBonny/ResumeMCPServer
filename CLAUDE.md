@@ -107,6 +107,27 @@ gates, and quick mode never skips a review, it just stops re-running one. If the
 comes back `BLOCKING` after the single round, **say so plainly** instead of quietly
 shipping it.
 
+### Quick polish (adapt an existing resume to a similar job)
+
+A separate, review-light path for applying to **many near-identical roles** from a resume
+that already works — use the `/polish-resume` skill. It is distinct from Quick mode (which is
+still the full loop, just fewer rounds): here the user **names an existing resume in
+`output/`** and gives a new JD, and **you** do ONE inline self-review (still fits? what's
+missing, what's now unnecessary, better keywords?), lightly edit, and re-render with
+`polish_resume` — **no relevance / critique / final sub-agents** unless the user asks. This
+path is only valid when starting from a named existing resume; for a genuinely new *kind* of
+role, use the full loop.
+
+- Get the starting content with `get_resume_content(source_name)` (returns the exact
+  `content` sidecar, or the `.tex` to mirror if the resume predates sidecars).
+- `polish_resume(source_name, name, content, company, job_description)` skips the relevance
+  gate (it is anchored to the named source) but still runs every deterministic guard —
+  em-dash/banned-phrase rejection and the page/ATS/coverage checks — and records a self-review
+  marker so `finalize_resume` works without a sub-agent critique. It still enforces the page
+  window and coverage.
+- `generate_resume` and its strict relevance gate are unchanged; sidecars are now written by
+  both `generate_resume` and `polish_resume`.
+
 ## Selection policy and the page window (`ui_guidelines`)
 
 Read these before selecting content; they change what "done" means.
@@ -170,6 +191,32 @@ unmet; missing merits never disqualify; `UNCERTAIN` means the catalogue can't co
 hard requirement. Present results in three groups (qualified / not qualified with the
 missing requirement named / uncertain). The auditor persona lives in
 `src/resume_mcp_server/critic.py`.
+
+## Output layout: one folder per job
+
+`output/<name>/` holds everything produced for a single application. **The folder
+carries the job identity, so files inside it never repeat the job name** — they use
+fixed, generic names:
+
+| File | What it is |
+|------|------------|
+| `Resume.tex` / `Resume.pdf` / `Resume.content.json` | the resume and its content sidecar |
+| `CoverLetter.tex` / `CoverLetter.pdf` / `CoverLetter.md` | the cover letter, when there is one |
+| `JobPosting.txt` | the ad as the user supplied it |
+
+`generate_resume` and `polish_resume` create the folder, write `Resume.*`, and save
+the posting automatically (`_save_job_posting`). **Cover letters have no tool** — you
+write them yourself, so it is on you to name them `CoverLetter.*` and put them in the
+job's folder. Any other extra for that job goes in the same folder under a short
+descriptive PascalCase name (e.g. `WhyStatement.txt`), again without the job prefix.
+
+Use `paths.job_file(name, suffix)`, `paths.cover_letter_file(name, suffix)`,
+`paths.job_posting_path(name)`, and `paths.job_dir(name)` rather than building paths by
+hand. Reads fall back through two older layouts (job-named files inside the folder, then
+everything flat in `output/`) so old resumes still resolve; writes always use the current
+names. Tectonic compiles beside the `.tex`, so the PDF follows its source automatically.
+`list_resumes` keys a job off its FOLDER name, since every folder's files are now
+`Resume.*` and the stems would otherwise collide.
 
 ## Privacy
 

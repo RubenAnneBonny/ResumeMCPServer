@@ -84,6 +84,35 @@ def _read_json(path: Path) -> dict[str, Any]:
         return json.load(f)
 
 
+def _content_sidecar_path(safe: str) -> Path:
+    """Where the structured `content` dict rendered for `safe` is persisted.
+
+    The `.tex`/`.pdf` are lossy for round-tripping (LaTeX escaping, template
+    macros), so generate_resume and polish_resume also drop the exact validated
+    content here. That lets the quick-polish path reload a resume as structured
+    data and lightly edit it instead of re-tailoring from scratch.
+    """
+    return paths.job_file(safe, ".content.json", create=True)
+
+
+def _write_content_sidecar(safe: str, content: dict[str, Any]) -> None:
+    _atomic_write_json(_content_sidecar_path(safe), content)
+
+
+def _save_job_posting(safe: str, job_description: str) -> None:
+    """Keep the ad next to the resume it produced.
+
+    Months later the PDF alone doesn't say what was applied for; the posting
+    does, and it is what a re-tailor or a follow-up interview needs.
+    """
+    text = (job_description or "").strip()
+    if not text:
+        return
+    paths.job_posting_path(safe, create=True).write_text(
+        text + "\n", encoding="utf-8"
+    )
+
+
 def _atomic_write_json(path: Path, content: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
@@ -747,8 +776,12 @@ def generate_resume(
         )
 
     tex_source = render_resume("resume.tex.j2", content, ui)
-    tex_path = paths.OUTPUT_DIR / f"{safe}.tex"
+    tex_path = paths.job_file(safe, ".tex", create=True)
     tex_path.write_text(tex_source, encoding="utf-8")
+    # Persist the exact structured input so this resume can later be reloaded and
+    # lightly edited (the quick-polish path) rather than re-tailored from scratch.
+    _write_content_sidecar(safe, content)
+    _save_job_posting(safe, job_description)
 
     result: dict[str, Any] = {
         "name": safe,
@@ -802,24 +835,54 @@ def generate_resume(
 def list_resumes() -> list[dict[str, Any]]:
     """List generated resumes in output/. Returns name, mtime, has_pdf, paths."""
     paths.ensure_dirs()
-    by_stem: dict[str, dict[str, Any]] = {}
-    for path in paths.OUTPUT_DIR.iterdir():
-        if not path.is_file():
-            continue
-        if path.suffix not in (".tex", ".pdf"):
-            continue
-        entry = by_stem.setdefault(
-            path.stem,
-            {"name": path.stem, "tex_path": None, "pdf_path": None, "mtime": 0.0},
+    entries: dict[str, dict[str, Any]] = {}
+
+    def _entry(name: str) -> dict[str, Any]:
+        return entries.setdefault(
+            name,
+            {
+                "name": name,
+                "tex_path": None,
+                "pdf_path": None,
+                "job_dir": None,
+                "mtime": 0.0,
+            },
         )
-        if path.suffix == ".tex":
-            entry["tex_path"] = str(path)
-        else:
-            entry["pdf_path"] = str(path)
+
+    def _touch(entry: dict[str, Any], path: Path) -> None:
         entry["mtime"] = max(entry["mtime"], path.stat().st_mtime)
 
+    for path in sorted(paths.OUTPUT_DIR.iterdir()):
+        # Current layout: one folder per job, named for the job. The FOLDER is
+        # the resume's identity here — the files inside are Resume.*, so their
+        # stems would all collide.
+        if path.is_dir():
+            if path.name.startswith("."):
+                continue
+            entry = _entry(path.name)
+            entry["job_dir"] = str(path)
+            for suffix in (".tex", ".pdf"):
+                found = paths.job_file(path.name, suffix)
+                if found.exists():
+                    entry[f"{suffix.lstrip('.')}_path"] = str(found)
+            for nested in path.iterdir():
+                if nested.is_file():
+                    _touch(entry, nested)
+            entry["has_cover_letter"] = any(
+                paths.cover_letter_file(path.name, s).exists()
+                for s in (".pdf", ".tex", ".md")
+            )
+            entry["has_job_posting"] = paths.job_posting_path(path.name).exists()
+        # Legacy: resumes that were never moved into a folder.
+        elif path.suffix in (".tex", ".pdf"):
+            entry = _entry(path.stem)
+            entry[f"{path.suffix.lstrip('.')}_path"] = str(path)
+            entry.setdefault("has_cover_letter", False)
+            entry.setdefault("has_job_posting", False)
+            _touch(entry, path)
+
     out: list[dict[str, Any]] = []
-    for entry in by_stem.values():
+    for entry in entries.values():
         entry["has_pdf"] = entry["pdf_path"] is not None
         entry["modified_at"] = datetime.fromtimestamp(
             entry["mtime"], tz=timezone.utc
@@ -861,7 +924,7 @@ def compile_resume(name: str) -> dict[str, Any]:
     Returns the same shape as generate_resume.
     """
     safe = _safe_name(name)
-    tex_path = paths.OUTPUT_DIR / f"{safe}.tex"
+    tex_path = paths.job_file(safe, ".tex")
     if not tex_path.exists():
         raise FileNotFoundError(
             f"No .tex file found for '{safe}' in {paths.OUTPUT_DIR}. "
@@ -882,6 +945,186 @@ def compile_resume(name: str) -> dict[str, Any]:
         result["stdout"] = cr.stdout[-4000:]
     if cr.stderr:
         result["stderr"] = cr.stderr[-4000:]
+    return result
+
+
+@mcp.tool()
+def get_resume_content(name: str) -> dict[str, Any]:
+    """Return the structured `content` a resume was rendered from — the polish seed.
+
+    The quick-polish path (polish_resume) starts from an existing, already-good
+    resume. This returns the exact structured input to edit:
+
+      - If output/<name>.content.json exists (any resume generated or polished
+        after sidecars were added), `content` is that dict, ready to tweak and
+        hand to polish_resume.
+      - Otherwise (older resumes) `has_content` is False and `content` is null;
+        `tex_source` carries the rendered .tex so you can mirror its exact
+        selected entries and bullet wording when rebuilding the content dict.
+
+    Args:
+        name: filename stem of an existing resume in output/, e.g. "acme_swe_2026".
+            Must match [A-Za-z0-9_-]+.
+
+    Returns {name, has_content, content, tex_path, pdf_path, tex_source?}.
+    """
+    safe = _safe_name(name)
+    tex_path = paths.job_file(safe, ".tex")
+    pdf_path = paths.job_file(safe, ".pdf")
+    sidecar = paths.job_file(safe, ".content.json")
+    if not tex_path.exists() and not sidecar.exists():
+        raise FileNotFoundError(
+            f"No resume found for '{safe}' in {paths.OUTPUT_DIR}. "
+            "Use list_resumes() to see available files."
+        )
+    result: dict[str, Any] = {
+        "name": safe,
+        "has_content": sidecar.exists(),
+        "content": _read_json(sidecar) if sidecar.exists() else None,
+        "tex_path": str(tex_path) if tex_path.exists() else None,
+        "pdf_path": str(pdf_path) if pdf_path.exists() else None,
+    }
+    if not sidecar.exists() and tex_path.exists():
+        result["tex_source"] = tex_path.read_text(encoding="utf-8")
+        result["note"] = (
+            "No content sidecar for this resume (generated before sidecars "
+            "existed). Rebuild the content dict by mirroring the entries and "
+            "bullets in tex_source, then adjust for the new job."
+        )
+    return result
+
+
+@mcp.tool()
+def polish_resume(
+    source_name: str,
+    name: str,
+    content: dict[str, Any],
+    company: str,
+    job_description: str,
+    compile_pdf: bool = True,
+) -> dict[str, Any]:
+    """Quick path: adapt an EXISTING good resume to a similar job, review-light.
+
+    For applying to many similar roles. Instead of the full tailoring loop (three
+    fresh sub-agent reviews), you start from a resume the user names, do ONE
+    inline self-review yourself (still fits? what's missing, what's now
+    unnecessary, better keywords?), lightly edit `content`, and render.
+
+    Unlike generate_resume, this is NOT gated on a relevance review — that is the
+    speed win, and it is justified because the polish is anchored to `source_name`,
+    an existing resume the user explicitly pointed at (its .tex must exist). Every
+    deterministic guard still runs: content validation, forbidden-dash and
+    banned-phrase rejection, and the page/ATS/coverage checks. Get the starting
+    `content` from get_resume_content(source_name).
+
+    This records a self-review marker (honestly labelled — no sub-agent critique
+    ran) so finalize_resume works unchanged: it still enforces the page window and
+    section coverage. Use the full loop (generate_resume) for a genuinely new kind
+    of role; use this to iterate across near-identical postings.
+
+    Args:
+        source_name: stem of the existing resume being adapted, e.g.
+            "acme_swe_2026". Its output/<source_name>.tex must exist.
+        name: filename stem for the polished output. Must match [A-Za-z0-9_-]+;
+            may equal source_name to overwrite in place.
+        content: the lightly-edited structured dict (same shape as personal_info).
+        company: hiring company for the new job.
+        job_description: the new JD text.
+        compile_pdf: if True (default), compile to PDF with Tectonic.
+
+    Returns generate_resume's result shape plus "polished_from".
+    """
+    safe = _safe_name(name)
+    safe_source = _safe_name(source_name)
+    source_tex = paths.job_file(safe_source, ".tex")
+    if not source_tex.exists():
+        raise FileNotFoundError(
+            f"No source resume '{safe_source}' in {paths.OUTPUT_DIR} to polish "
+            "from. polish_resume must be anchored to an existing resume — use "
+            "list_resumes() to see available files, or generate_resume for a new "
+            "kind of role."
+        )
+    paths.ensure_dirs()
+    _bootstrap_ui_guidelines()
+    ui = _read_json(paths.UI_GUIDELINES_PATH)
+
+    content = validate_personal_info(content)
+
+    dash_findings = checks.find_forbidden_dashes(content)
+    if dash_findings:
+        raise ValueError(
+            "content contains forbidden dash characters (use commas, colons, or "
+            "parentheses instead):\n- " + "\n- ".join(dash_findings)
+        )
+    phrase_findings = checks.find_banned_phrases(content, _banned_phrases(ui))
+    if phrase_findings:
+        raise ValueError(
+            "content contains phrases banned by ui_guidelines.voice.banned_phrases. "
+            "Rewrite the affected text with concrete, specific wording:\n- "
+            + "\n- ".join(phrase_findings)
+        )
+
+    tex_source = render_resume("resume.tex.j2", content, ui)
+    tex_path = paths.job_file(safe, ".tex", create=True)
+    tex_path.write_text(tex_source, encoding="utf-8")
+    _write_content_sidecar(safe, content)
+    _save_job_posting(safe, job_description)
+
+    result: dict[str, Any] = {
+        "name": safe,
+        "polished_from": safe_source,
+        "tex_path": str(tex_path),
+        "compiled": False,
+        "next_step": (
+            "Fix any page/ATS/coverage finding below (overflow: cut the "
+            "lowest-relevance entry; underfill: add the next best or expand "
+            "highlights), then finalize_resume. No sub-agent critique is required "
+            "on the polish path."
+        ),
+    }
+
+    coverage_sections = _coverage_sections(ui)
+    if coverage_sections:
+        result["selection_check"] = checks.coverage_check(
+            content, _read_json(paths.PERSONAL_INFO_PATH), coverage_sections
+        )
+
+    if compile_pdf:
+        cr = compile_tex(tex_path)
+        result["compiled"] = cr.ok
+        if cr.ok and cr.pdf_path is not None:
+            result["pdf_path"] = str(cr.pdf_path)
+            result["page_check"] = checks.page_check(
+                cr.pdf_path, _max_pages(ui), _target_pages(ui)
+            )
+            result["ats_check"] = checks.ats_check(cr.pdf_path, content)
+        if cr.error:
+            result["error"] = cr.error
+        if cr.stdout:
+            result["stdout"] = cr.stdout[-4000:]
+        if cr.stderr:
+            result["stderr"] = cr.stderr[-4000:]
+
+    # Record the generation check for finalize's coverage gate, and a self-review
+    # marker so finalize's critique gate passes on this review-light path. The
+    # marker is explicit that no sub-agent critique ran — it documents what
+    # happened rather than pretending a recruiter review took place.
+    state.record_generation(
+        safe,
+        company,
+        job_description,
+        {"selection_check": result.get("selection_check")},
+    )
+    state.record_critique(
+        safe,
+        company,
+        job_description,
+        findings=(
+            f"Quick-polish path: adapted from source resume '{safe_source}' with "
+            "an inline agent self-review. No sub-agent recruiter critique was run "
+            "(polish_resume, not the full tailoring loop)."
+        ),
+    )
     return result
 
 
@@ -913,7 +1156,7 @@ def get_resume_critique_prompt(
     "how_to_use".
     """
     safe = _safe_name(name)
-    tex_path = paths.OUTPUT_DIR / f"{safe}.tex"
+    tex_path = paths.job_file(safe, ".tex")
     if not tex_path.exists():
         raise FileNotFoundError(
             f"No .tex file found for '{safe}' in {paths.OUTPUT_DIR}. "
@@ -1004,8 +1247,8 @@ def finalize_resume(
             "submit_resume_critique(name, company, job_description, findings) "
             "with the SAME name/company/job_description, then retry."
         )
-    tex_path = paths.OUTPUT_DIR / f"{safe}.tex"
-    pdf_path = paths.OUTPUT_DIR / f"{safe}.pdf"
+    tex_path = paths.job_file(safe, ".tex")
+    pdf_path = paths.job_file(safe, ".pdf")
 
     _bootstrap_ui_guidelines()
     ui = _read_json(paths.UI_GUIDELINES_PATH)
@@ -1050,12 +1293,12 @@ def finalize_resume(
 def _resume_plain_text(safe: str) -> str:
     """Plain text of a rendered resume — the PDF's extracted text if available
     (closest to what a human sees), else the raw .tex source."""
-    pdf_path = paths.OUTPUT_DIR / f"{safe}.pdf"
+    pdf_path = paths.job_file(safe, ".pdf")
     if pdf_path.exists():
         text = checks.pdf_text(pdf_path)
         if text and text.strip():
             return text
-    tex_path = paths.OUTPUT_DIR / f"{safe}.tex"
+    tex_path = paths.job_file(safe, ".tex")
     if tex_path.exists():
         return tex_path.read_text(encoding="utf-8")
     raise FileNotFoundError(

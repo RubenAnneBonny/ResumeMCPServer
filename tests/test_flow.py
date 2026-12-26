@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -52,7 +53,8 @@ def test_full_gated_flow(isolated):
     # 2. submit review unlocks generate
     server.submit_relevance_review(COMPANY, JD, "scores...")
     gen = server.generate_resume("r", content, COMPANY, JD, compile_pdf=False)
-    assert gen["tex_path"].endswith("r.tex")
+    # One folder per job: output/r/Resume.tex, not a job-named flat file.
+    assert Path(gen["tex_path"]) == paths.job_file("r", ".tex")
 
     # 3. finalize is blocked before a critique
     with pytest.raises(ValueError, match="no critique"):
@@ -90,7 +92,8 @@ def test_generate_allows_content_without_banned_phrases(isolated):
     server.submit_relevance_review(COMPANY, JD, "scores...")
     content = {"name": "Ada", "summary": "Byggde en riskmodell i Python."}
     gen = server.generate_resume("r", content, COMPANY, JD, compile_pdf=False)
-    assert gen["tex_path"].endswith("r.tex")
+    # One folder per job: output/r/Resume.tex, not a job-named flat file.
+    assert Path(gen["tex_path"]) == paths.job_file("r", ".tex")
 
 
 def test_selection_check_absent_when_flag_off(isolated):
